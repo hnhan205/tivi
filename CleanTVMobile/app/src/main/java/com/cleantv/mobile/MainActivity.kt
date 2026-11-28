@@ -45,6 +45,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -129,7 +130,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startRelayAndCast(source: StreamSource, title: String) {
-        val svcIntent = Intent(this, CastRelayService::class.java)
+        val svcIntent = Intent(this, CastRelayService::class.java).apply {
+            putExtra(CastRelayService.EXTRA_URL, source.url)
+            putExtra(CastRelayService.EXTRA_REFERER, source.referer)
+            putExtra(CastRelayService.EXTRA_UA, source.userAgent)
+            putExtra(CastRelayService.EXTRA_COOKIE, source.cookie)
+            putExtra(CastRelayService.EXTRA_TITLE, title)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(svcIntent)
         } else {
@@ -169,6 +176,8 @@ fun CleanTVApp(
     var tvStatus by remember { mutableStateOf(TvStatus(online = false)) }
     var vtvStream by remember { mutableStateOf<StreamSource?>(null) }
     var ytStream by remember { mutableStateOf<StreamSource?>(null) }
+    var ytAutoCast by remember { mutableStateOf(true) }
+    var lastAutoCastYtUrl by remember { mutableStateOf("") }
     var irVariantIndex by remember { mutableIntStateOf(0) }
 
     fun triggerSmartPower() {
@@ -267,22 +276,44 @@ fun CleanTVApp(
             }
         },
     ) { padding ->
-        fun castSource(src: StreamSource, title: String) {
+        fun castSource(
+            src: StreamSource,
+            title: String,
+            latestStreamProvider: () -> StreamSource? = { src },
+            showToast: Boolean = true,
+        ) {
             scope.launch {
-                try {
-                    onCastStream(src, title)
-                    val phoneIp = getPhoneWifiIp()
-                    val isHls = src.url.contains(".m3u8", ignoreCase = true)
-                    val target = if (isHls) {
-                        "http://$phoneIp:8088/live.ts"
-                    } else {
-                        "http://$phoneIp:8088/proxy"
+                var activeSrc = src
+                for (attempt in 0..2) {
+                    try {
+                        onCastStream(activeSrc, title)
+                        val phoneIp = getPhoneWifiIp()
+                        val isHls = activeSrc.url.contains(".m3u8", ignoreCase = true)
+                        val target = if (isHls) {
+                            "http://$phoneIp:8088/live.ts"
+                        } else {
+                            "http://$phoneIp:8088/proxy"
+                        }
+                        val mime = if (isHls) "video/vnd.dlna.mpeg-tts" else "video/mp4"
+                        tvClient.castStream(target, mime, title)
+                        if (showToast && attempt == 0) {
+                            Toast.makeText(context, "Đang phát $title lên TV!", Toast.LENGTH_SHORT).show()
+                        }
+
+                        // Watchdog: if TV drops back to STOPPED/NO_MEDIA_PRESENT within 3s (e.g. short intro/ad), retry latest stream
+                        delay(3500)
+                        val status = tvClient.getStatus()
+                        val dropped = status.online &&
+                            (status.transportState == "STOPPED" || status.transportState == "NO_MEDIA_PRESENT")
+                        if (!dropped) break
+                        activeSrc = latestStreamProvider() ?: activeSrc
+                    } catch (e: Exception) {
+                        if (attempt == 2) {
+                            Toast.makeText(context, "Lỗi phát TV: ${e.message}", Toast.LENGTH_LONG).show()
+                        } else {
+                            delay(800)
+                        }
                     }
-                    val mime = if (isHls) "video/vnd.dlna.mpeg-tts" else "video/mp4"
-                    tvClient.castStream(target, mime, title)
-                    Toast.makeText(context, "Đang phát $title lên TV!", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    Toast.makeText(context, "Lỗi phát TV: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -298,16 +329,28 @@ fun CleanTVApp(
                 defaultReferer = "https://vtvgo.vn/",
                 visible = selectedTab == 0,
                 detectedStream = vtvStream,
+                autoCastEnabled = false,
                 onStreamDetected = { vtvStream = it },
-                onCastClick = { castSource(it, "VTVgo Live") },
+                onCastClick = { castSource(it, "VTVgo Live", latestStreamProvider = { vtvStream }) },
             )
             EmbeddedWebTab(
                 homeUrl = "https://m.youtube.com/",
                 defaultReferer = "https://m.youtube.com/",
                 visible = selectedTab == 1,
                 detectedStream = ytStream,
-                onStreamDetected = { ytStream = it },
-                onCastClick = { castSource(it, "YouTube") },
+                autoCastEnabled = ytAutoCast,
+                onToggleAutoCast = { ytAutoCast = !ytAutoCast },
+                onStreamDetected = { src ->
+                    ytStream = src
+                    if (ytAutoCast && src.url != lastAutoCastYtUrl) {
+                        lastAutoCastYtUrl = src.url
+                        castSource(src, "YouTube", latestStreamProvider = { ytStream }, showToast = true)
+                    }
+                },
+                onCastClick = {
+                    lastAutoCastYtUrl = it.url
+                    castSource(it, "YouTube", latestStreamProvider = { ytStream })
+                },
             )
             if (selectedTab == 2) {
                 RemoteAndMirrorTab(
@@ -342,10 +385,19 @@ fun EmbeddedWebTab(
     defaultReferer: String,
     visible: Boolean,
     detectedStream: StreamSource?,
+    autoCastEnabled: Boolean,
+    onToggleAutoCast: (() -> Unit)? = null,
     onStreamDetected: (StreamSource) -> Unit,
     onCastClick: (StreamSource) -> Unit,
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    fun silencePhonePlayer() {
+        webViewRef?.evaluateJavascript(
+            "(function(){document.querySelectorAll('video,audio').forEach(function(e){try{e.muted=true;e.pause();}catch(_){}});})();",
+            null,
+        )
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         AndroidView(
@@ -363,6 +415,14 @@ fun EmbeddedWebTab(
                             request: WebResourceRequest?,
                         ): WebResourceResponse? {
                             val reqUrl = request?.url?.toString().orEmpty()
+                            val isAdOrPreview = reqUrl.contains("doubleclick", ignoreCase = true) ||
+                                reqUrl.contains("googlesyndication", ignoreCase = true) ||
+                                reqUrl.contains("adformat=", ignoreCase = true) ||
+                                reqUrl.contains("oad=", ignoreCase = true) ||
+                                reqUrl.contains("pagead", ignoreCase = true)
+                            if (isAdOrPreview) {
+                                return super.shouldInterceptRequest(view, request)
+                            }
                             val isMedia = reqUrl.contains(".m3u8", ignoreCase = true) ||
                                 reqUrl.contains(".mp4", ignoreCase = true) ||
                                 (reqUrl.contains("videoplayback", ignoreCase = true) &&
@@ -378,6 +438,9 @@ fun EmbeddedWebTab(
                                 val ref = headers["Referer"] ?: defaultReferer
                                 val cookie = CookieManager.getInstance().getCookie(reqUrl).orEmpty()
                                 view?.post {
+                                    if (autoCastEnabled) {
+                                        silencePhonePlayer()
+                                    }
                                     onStreamDetected(
                                         StreamSource(
                                             url = cleanUrl,
@@ -399,13 +462,23 @@ fun EmbeddedWebTab(
             },
         )
 
+        if (visible && onToggleAutoCast != null) {
+            FilterChip(
+                selected = autoCastEnabled,
+                onClick = onToggleAutoCast,
+                label = {
+                    Text(if (autoCastEnabled) "Tự phát TV: BẬT" else "Tự phát TV: TẮT")
+                },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(12.dp),
+            )
+        }
+
         if (visible && detectedStream != null) {
             ExtendedFloatingActionButton(
                 onClick = {
-                    webViewRef?.evaluateJavascript(
-                        "(function(){document.querySelectorAll('video,audio').forEach(function(e){try{e.muted=true;e.pause();}catch(_){}});})();",
-                        null,
-                    )
+                    silencePhonePlayer()
                     onCastClick(detectedStream)
                 },
                 containerColor = Color(0xFF0284C7),

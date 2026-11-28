@@ -118,13 +118,17 @@ class HlsRelayServer(private val port: Int = 8088) {
                         it.remove()
                     }
                 }
-                val ok = pipeUrlToOutput(segUrl, src, out)
+                var ok = pipeUrlToOutput(segUrl, src, out)
+                if (!ok && running.get() && currentSource?.url == src.url) {
+                    Thread.sleep(300)
+                    ok = pipeUrlToOutput(segUrl, src, out)
+                }
                 if (!ok) return
                 streamedAny = true
             }
 
             if (!playlistText.contains("#EXT-X-ENDLIST")) {
-                Thread.sleep(if (streamedAny) 800 else 1500)
+                Thread.sleep(if (streamedAny) 700 else 1200)
             } else {
                 break
             }
@@ -135,8 +139,9 @@ class HlsRelayServer(private val port: Int = 8088) {
         val text = runCatching { fetchText(masterUrl, src) }.getOrNull() ?: return masterUrl
         if (!text.contains("#EXT-X-STREAM-INF")) return masterUrl
 
-        var bestUrl = masterUrl
-        var bestBandwidth = -1
+        var chosenUrl = masterUrl
+        var chosenBandwidth = -1
+        var fallbackUrl = masterUrl
         var pendingBandwidth = 0
         for (rawLine in text.lines()) {
             val line = rawLine.trim()
@@ -144,13 +149,16 @@ class HlsRelayServer(private val port: Int = 8088) {
                 pendingBandwidth = Regex("BANDWIDTH=(\\d+)").find(line)
                     ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             } else if (line.isNotEmpty() && !line.startsWith("#")) {
-                if (pendingBandwidth >= bestBandwidth) {
-                    bestBandwidth = pendingBandwidth
-                    bestUrl = resolveRelativeUrl(masterUrl, line)
+                val resolved = resolveRelativeUrl(masterUrl, line)
+                if (fallbackUrl == masterUrl) fallbackUrl = resolved
+                // Prefer <= 3.5 Mbps so 2016 TV Wi-Fi & buffer stay stable without stuttering
+                if (pendingBandwidth in 500_000..3_500_000 && pendingBandwidth >= chosenBandwidth) {
+                    chosenBandwidth = pendingBandwidth
+                    chosenUrl = resolved
                 }
             }
         }
-        return bestUrl
+        return if (chosenBandwidth > 0) chosenUrl else fallbackUrl
     }
 
     private fun parseSegments(playlist: String, baseUrl: String): List<String> =

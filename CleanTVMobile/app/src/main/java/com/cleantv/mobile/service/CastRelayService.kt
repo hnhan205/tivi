@@ -18,6 +18,11 @@ class CastRelayService : Service() {
         const val CHANNEL_ID = "cleantv_cast_channel"
         const val NOTIF_ID = 1001
         const val ACTION_STOP = "com.cleantv.mobile.ACTION_STOP"
+        const val EXTRA_URL = "extra_url"
+        const val EXTRA_REFERER = "extra_referer"
+        const val EXTRA_UA = "extra_ua"
+        const val EXTRA_COOKIE = "extra_cookie"
+        const val EXTRA_TITLE = "extra_title"
         const val RELAY_PORT = 8088
     }
 
@@ -41,7 +46,20 @@ class CastRelayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForeground(NOTIF_ID, buildNotification("CleanTV đang giữ kết nối phát lên TV"))
+
+        val url = intent?.getStringExtra(EXTRA_URL)
+        val title = intent?.getStringExtra(EXTRA_TITLE) ?: "CleanTV"
+        if (!url.isNullOrBlank()) {
+            relayServer.currentSource = StreamSource(
+                url = url,
+                referer = intent.getStringExtra(EXTRA_REFERER).orEmpty(),
+                userAgent = intent.getStringExtra(EXTRA_UA).orEmpty(),
+                cookie = intent.getStringExtra(EXTRA_COOKIE).orEmpty(),
+            )
+            startForeground(NOTIF_ID, buildNotification("Đang phát: $title"))
+        } else {
+            startForeground(NOTIF_ID, buildNotification("CleanTV đang giữ kết nối phát lên TV"))
+        }
         return START_STICKY
     }
 
