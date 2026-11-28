@@ -202,7 +202,8 @@ class HlsRelayServer(private val port: Int = 8088) {
             val contentType = conn.contentType ?: "video/mp4"
             val contentLen = conn.getHeaderField("Content-Length")
             val contentRange = conn.getHeaderField("Content-Range")
-            val sb = StringBuilder("HTTP/1.1 $code OK\r\n")
+            val statusText = if (code == 206) "Partial Content" else "OK"
+            val sb = StringBuilder("HTTP/1.1 $code $statusText\r\n")
             sb.append("Content-Type: $contentType\r\n")
             if (contentLen != null) sb.append("Content-Length: $contentLen\r\n")
             if (contentRange != null) sb.append("Content-Range: $contentRange\r\n")

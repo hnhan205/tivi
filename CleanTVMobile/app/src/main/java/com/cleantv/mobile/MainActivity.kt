@@ -82,6 +82,7 @@ import com.cleantv.mobile.service.CastRelayService
 import com.cleantv.mobile.tv.PanasonicTvClient
 import com.cleantv.mobile.tv.TvStatus
 import com.cleantv.mobile.tv.getPhoneWifiIp
+import com.cleantv.mobile.youtube.YouTubeStreamExtractor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -177,7 +178,7 @@ fun CleanTVApp(
     var vtvStream by remember { mutableStateOf<StreamSource?>(null) }
     var ytStream by remember { mutableStateOf<StreamSource?>(null) }
     var ytAutoCast by remember { mutableStateOf(true) }
-    var lastAutoCastYtUrl by remember { mutableStateOf("") }
+    var lastYtVideoId by remember { mutableStateOf("") }
     var irVariantIndex by remember { mutableIntStateOf(0) }
 
     fun triggerSmartPower() {
@@ -330,6 +331,7 @@ fun CleanTVApp(
                 visible = selectedTab == 0,
                 detectedStream = vtvStream,
                 autoCastEnabled = false,
+                interceptMediaRequests = true,
                 onStreamDetected = { vtvStream = it },
                 onCastClick = { castSource(it, "VTVgo Live", latestStreamProvider = { vtvStream }) },
             )
@@ -339,16 +341,36 @@ fun CleanTVApp(
                 visible = selectedTab == 1,
                 detectedStream = ytStream,
                 autoCastEnabled = ytAutoCast,
+                interceptMediaRequests = false,
                 onToggleAutoCast = { ytAutoCast = !ytAutoCast },
-                onStreamDetected = { src ->
-                    ytStream = src
-                    if (ytAutoCast && src.url != lastAutoCastYtUrl) {
-                        lastAutoCastYtUrl = src.url
-                        castSource(src, "YouTube", latestStreamProvider = { ytStream }, showToast = true)
+                onPageUrlChanged = { pageUrl ->
+                    val videoId = YouTubeStreamExtractor.extractVideoId(pageUrl) ?: return@EmbeddedWebTab
+                    if (videoId == lastYtVideoId) return@EmbeddedWebTab
+                    lastYtVideoId = videoId
+                    scope.launch {
+                        runCatching { YouTubeStreamExtractor.extractPlayableStream(videoId) }
+                            .onSuccess { extracted ->
+                                ytStream = extracted.source
+                                if (ytAutoCast) {
+                                    castSource(
+                                        extracted.source,
+                                        extracted.title,
+                                        latestStreamProvider = { ytStream },
+                                        showToast = true,
+                                    )
+                                }
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    "Không tách được luồng YouTube: ${err.message}",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
                     }
                 },
+                onStreamDetected = { ytStream = it },
                 onCastClick = {
-                    lastAutoCastYtUrl = it.url
                     castSource(it, "YouTube", latestStreamProvider = { ytStream })
                 },
             )
@@ -386,7 +408,9 @@ fun EmbeddedWebTab(
     visible: Boolean,
     detectedStream: StreamSource?,
     autoCastEnabled: Boolean,
+    interceptMediaRequests: Boolean = true,
     onToggleAutoCast: (() -> Unit)? = null,
+    onPageUrlChanged: ((String) -> Unit)? = null,
     onStreamDetected: (StreamSource) -> Unit,
     onCastClick: (StreamSource) -> Unit,
 ) {
@@ -410,10 +434,29 @@ fun EmbeddedWebTab(
                     settings.mediaPlaybackRequiresUserGesture = false
                     webChromeClient = WebChromeClient()
                     webViewClient = object : WebViewClient() {
+                        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                            super.doUpdateVisitedHistory(view, url, isReload)
+                            if (!url.isNullOrBlank() && onPageUrlChanged != null) {
+                                if (autoCastEnabled) silencePhonePlayer()
+                                onPageUrlChanged(url)
+                            }
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            super.onPageFinished(view, url)
+                            if (!url.isNullOrBlank() && onPageUrlChanged != null) {
+                                if (autoCastEnabled) silencePhonePlayer()
+                                onPageUrlChanged(url)
+                            }
+                        }
+
                         override fun shouldInterceptRequest(
                             view: WebView?,
                             request: WebResourceRequest?,
                         ): WebResourceResponse? {
+                            if (!interceptMediaRequests) {
+                                return super.shouldInterceptRequest(view, request)
+                            }
                             val reqUrl = request?.url?.toString().orEmpty()
                             val isAdOrPreview = reqUrl.contains("doubleclick", ignoreCase = true) ||
                                 reqUrl.contains("googlesyndication", ignoreCase = true) ||
@@ -424,15 +467,8 @@ fun EmbeddedWebTab(
                                 return super.shouldInterceptRequest(view, request)
                             }
                             val isMedia = reqUrl.contains(".m3u8", ignoreCase = true) ||
-                                reqUrl.contains(".mp4", ignoreCase = true) ||
-                                (reqUrl.contains("videoplayback", ignoreCase = true) &&
-                                    reqUrl.contains("mime=video", ignoreCase = true))
+                                reqUrl.contains(".mp4", ignoreCase = true)
                             if (isMedia) {
-                                val cleanUrl = if (reqUrl.contains("videoplayback", ignoreCase = true)) {
-                                    reqUrl.replace(Regex("&range=[^&]*"), "")
-                                } else {
-                                    reqUrl
-                                }
                                 val headers = request?.requestHeaders.orEmpty()
                                 val ua = headers["User-Agent"] ?: settings.userAgentString
                                 val ref = headers["Referer"] ?: defaultReferer
@@ -443,7 +479,7 @@ fun EmbeddedWebTab(
                                     }
                                     onStreamDetected(
                                         StreamSource(
-                                            url = cleanUrl,
+                                            url = reqUrl,
                                             referer = ref,
                                             userAgent = ua,
                                             cookie = cookie,
