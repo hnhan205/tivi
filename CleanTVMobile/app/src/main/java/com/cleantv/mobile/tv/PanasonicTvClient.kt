@@ -174,7 +174,8 @@ class PanasonicTvClient(
     }
 
     private fun buildDidl(mediaUrl: String, mimeType: String, title: String): String {
-        val flags = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        val op = if (mimeType == "video/mp4") "01" else "00"
+        val flags = "DLNA.ORG_OP=$op;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
         return """<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>${escapeXml(title)}</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:$mimeType:$flags">${escapeXml(mediaUrl)}</res></item></DIDL-Lite>"""
     }
 

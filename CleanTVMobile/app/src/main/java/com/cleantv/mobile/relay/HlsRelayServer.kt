@@ -63,24 +63,27 @@ class HlsRelayServer(private val port: Int = 8088) {
                 }
             }
 
-            val path = requestLine.split(" ").getOrNull(1).orEmpty()
+            val parts = requestLine.split(" ")
+            val method = parts.getOrNull(0)?.uppercase().orEmpty()
+            val path = parts.getOrNull(1).orEmpty()
+            val headOnly = method == "HEAD"
             val src = currentSource
             val out = client.getOutputStream()
 
             if (src == null) {
-                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray())
+                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                 return
             }
 
             if (path.startsWith("/live.ts")) {
-                streamHlsAsMpegTs(src, out)
+                streamHlsAsMpegTs(src, out, headOnly)
             } else {
-                proxyDirect(src, rangeHeader, out)
+                proxyDirect(src, rangeHeader, out, headOnly)
             }
         }
     }
 
-    private fun streamHlsAsMpegTs(src: StreamSource, out: OutputStream) {
+    private fun streamHlsAsMpegTs(src: StreamSource, out: OutputStream, headOnly: Boolean = false) {
         val headers = (
             "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: video/vnd.dlna.mpeg-tts\r\n" +
@@ -89,6 +92,7 @@ class HlsRelayServer(private val port: Int = 8088) {
             ).toByteArray()
         out.write(headers)
         out.flush()
+        if (headOnly) return
 
         val seenSegments = LinkedHashSet<String>()
         var playlistUrl = resolveVariantPlaylist(src.url, src)
@@ -193,9 +197,10 @@ class HlsRelayServer(private val port: Int = 8088) {
         }
     }
 
-    private fun proxyDirect(src: StreamSource, rangeHeader: String?, out: OutputStream) {
+    private fun proxyDirect(src: StreamSource, rangeHeader: String?, out: OutputStream, headOnly: Boolean = false) {
         try {
             val conn = openConn(src.url, src).apply {
+                if (headOnly) requestMethod = "HEAD"
                 if (rangeHeader != null) setRequestProperty("Range", rangeHeader)
             }
             val code = conn.responseCode
@@ -208,8 +213,11 @@ class HlsRelayServer(private val port: Int = 8088) {
             if (contentLen != null) sb.append("Content-Length: $contentLen\r\n")
             if (contentRange != null) sb.append("Content-Range: $contentRange\r\n")
             sb.append("Accept-Ranges: bytes\r\n")
-            sb.append("transferMode.dlna.org: Streaming\r\n\r\n")
+            sb.append("transferMode.dlna.org: Streaming\r\n")
+            sb.append("Connection: close\r\n\r\n")
             out.write(sb.toString().toByteArray())
+            out.flush()
+            if (headOnly) return
 
             val buf = ByteArray(32768)
             conn.inputStream.use { input ->

@@ -18,6 +18,9 @@ data class ExtractedYouTube(
     val source: StreamSource,
 )
 
+private const val YT_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+
 private class SimpleHttpDownloader : Downloader() {
     override fun execute(request: Request): Response {
         val conn = (URL(request.url()).openConnection() as HttpURLConnection).apply {
@@ -25,10 +28,7 @@ private class SimpleHttpDownloader : Downloader() {
             connectTimeout = 10000
             readTimeout = 15000
             instanceFollowRedirects = true
-            setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-            )
+            setRequestProperty("User-Agent", YT_USER_AGENT)
             request.headers().forEach { (key, values) ->
                 values.forEach { value -> addRequestProperty(key, value) }
             }
@@ -78,7 +78,11 @@ object YouTubeStreamExtractor {
         if (!hls.isNullOrBlank()) {
             return@withContext ExtractedYouTube(
                 title = title,
-                source = StreamSource(url = hls, referer = "https://www.youtube.com/"),
+                source = StreamSource(
+                    url = hls,
+                    referer = "https://www.youtube.com/",
+                    userAgent = YT_USER_AGENT,
+                ),
             )
         }
 
@@ -93,6 +97,7 @@ object YouTubeStreamExtractor {
             source = StreamSource(
                 url = mp4Muxed.content,
                 referer = "https://www.youtube.com/",
+                userAgent = YT_USER_AGENT,
             ),
         )
     }
