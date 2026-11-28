@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.Settings
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -34,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.OndemandVideo
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SettingsRemote
 import androidx.compose.material3.Button
@@ -162,7 +164,8 @@ fun CleanTVApp(
     var selectedTab by remember { mutableIntStateOf(0) }
     var tvIp by remember { mutableStateOf(tvClient.tvIp) }
     var tvStatus by remember { mutableStateOf(TvStatus(online = false)) }
-    var detectedStream by remember { mutableStateOf<StreamSource?>(null) }
+    var vtvStream by remember { mutableStateOf<StreamSource?>(null) }
+    var ytStream by remember { mutableStateOf<StreamSource?>(null) }
 
     LaunchedEffect(tvIp) {
         tvClient.tvIp = tvIp
@@ -217,48 +220,66 @@ fun CleanTVApp(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Default.LiveTv, contentDescription = null) },
-                    label = { Text("VTVgo & Phát") },
+                    label = { Text("VTVgo") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.OndemandVideo, contentDescription = null) },
+                    label = { Text("YouTube") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
                     icon = { Icon(Icons.Default.SettingsRemote, contentDescription = null) },
-                    label = { Text("Điều khiển & Mirror") },
+                    label = { Text("Điều khiển") },
                 )
             }
         },
     ) { padding ->
+        fun castSource(src: StreamSource, title: String) {
+            scope.launch {
+                try {
+                    onCastStream(src, title)
+                    val phoneIp = getPhoneWifiIp()
+                    val isHls = src.url.contains(".m3u8", ignoreCase = true)
+                    val target = if (isHls) {
+                        "http://$phoneIp:8088/live.ts"
+                    } else {
+                        "http://$phoneIp:8088/proxy"
+                    }
+                    val mime = if (isHls) "video/vnd.dlna.mpeg-tts" else "video/mp4"
+                    tvClient.castStream(target, mime, title)
+                    Toast.makeText(context, "Đang phát $title lên TV!", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Lỗi phát TV: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .background(Color(0xFF020617)),
         ) {
-            if (selectedTab == 0) {
-                VtvGoWebTab(
-                    detectedStream = detectedStream,
-                    onStreamDetected = { detectedStream = it },
-                    onCastClick = { src ->
-                        scope.launch {
-                            try {
-                                onCastStream(src, "VTVgo Live")
-                                val phoneIp = getPhoneWifiIp()
-                                val isHls = src.url.contains(".m3u8", ignoreCase = true)
-                                val target = if (isHls) {
-                                    "http://$phoneIp:8088/live.ts"
-                                } else {
-                                    "http://$phoneIp:8088/proxy"
-                                }
-                                val mime = if (isHls) "video/vnd.dlna.mpeg-tts" else "video/mp4"
-                                tvClient.castStream(target, mime, "VTVgo Live")
-                                Toast.makeText(context, "Đang phát lên TV!", Toast.LENGTH_SHORT).show()
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "Lỗi phát TV: ${e.message}", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    },
-                )
-            } else {
+            EmbeddedWebTab(
+                homeUrl = "https://vtvgo.vn/",
+                defaultReferer = "https://vtvgo.vn/",
+                visible = selectedTab == 0,
+                detectedStream = vtvStream,
+                onStreamDetected = { vtvStream = it },
+                onCastClick = { castSource(it, "VTVgo Live") },
+            )
+            EmbeddedWebTab(
+                homeUrl = "https://m.youtube.com/",
+                defaultReferer = "https://m.youtube.com/",
+                visible = selectedTab == 1,
+                detectedStream = ytStream,
+                onStreamDetected = { ytStream = it },
+                onCastClick = { castSource(it, "YouTube") },
+            )
+            if (selectedTab == 2) {
                 RemoteAndMirrorTab(
                     tvIp = tvIp,
                     tvStatus = tvStatus,
@@ -273,7 +294,10 @@ fun CleanTVApp(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun VtvGoWebTab(
+fun EmbeddedWebTab(
+    homeUrl: String,
+    defaultReferer: String,
+    visible: Boolean,
     detectedStream: StreamSource?,
     onStreamDetected: (StreamSource) -> Unit,
     onCastClick: (StreamSource) -> Unit,
@@ -293,17 +317,24 @@ fun VtvGoWebTab(
                             request: WebResourceRequest?,
                         ): WebResourceResponse? {
                             val reqUrl = request?.url?.toString().orEmpty()
-                            if (reqUrl.contains(".m3u8", ignoreCase = true) ||
-                                reqUrl.contains(".mp4", ignoreCase = true)
-                            ) {
+                            val isMedia = reqUrl.contains(".m3u8", ignoreCase = true) ||
+                                reqUrl.contains(".mp4", ignoreCase = true) ||
+                                (reqUrl.contains("videoplayback", ignoreCase = true) &&
+                                    reqUrl.contains("mime=video", ignoreCase = true))
+                            if (isMedia) {
+                                val cleanUrl = if (reqUrl.contains("videoplayback", ignoreCase = true)) {
+                                    reqUrl.replace(Regex("&range=[^&]*"), "")
+                                } else {
+                                    reqUrl
+                                }
                                 val headers = request?.requestHeaders.orEmpty()
                                 val ua = headers["User-Agent"] ?: settings.userAgentString
-                                val ref = headers["Referer"] ?: "https://vtvgo.vn/"
+                                val ref = headers["Referer"] ?: defaultReferer
                                 val cookie = CookieManager.getInstance().getCookie(reqUrl).orEmpty()
                                 view?.post {
                                     onStreamDetected(
                                         StreamSource(
-                                            url = reqUrl,
+                                            url = cleanUrl,
                                             referer = ref,
                                             userAgent = ua,
                                             cookie = cookie,
@@ -314,12 +345,15 @@ fun VtvGoWebTab(
                             return super.shouldInterceptRequest(view, request)
                         }
                     }
-                    loadUrl("https://vtvgo.vn/")
+                    loadUrl(homeUrl)
                 }
+            },
+            update = { webView ->
+                webView.visibility = if (visible) View.VISIBLE else View.GONE
             },
         )
 
-        if (detectedStream != null) {
+        if (visible && detectedStream != null) {
             ExtendedFloatingActionButton(
                 onClick = { onCastClick(detectedStream) },
                 containerColor = Color(0xFF0284C7),
@@ -328,7 +362,7 @@ fun VtvGoWebTab(
                     .align(Alignment.BottomEnd)
                     .padding(16.dp),
                 icon = { Icon(Icons.Default.Cast, contentDescription = null) },
-                text = { Text("Phát kênh này lên TV", fontWeight = FontWeight.Bold) },
+                text = { Text("Phát lên TV", fontWeight = FontWeight.Bold) },
             )
         }
     }
@@ -449,12 +483,6 @@ fun RemoteAndMirrorTab(
                     OutlinedButton(onClick = { send("NRC_VOLDOWN-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Vol -") }
                     OutlinedButton(onClick = { send("NRC_MUTE-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Tắt tiếng") }
                     OutlinedButton(onClick = { send("NRC_VOLUP-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Vol +") }
-                }
-                OutlinedButton(
-                    onClick = { scope.launch { runCatching { tvClient.launchYouTube() } } },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Mở YouTube trên TV")
                 }
             }
         }
