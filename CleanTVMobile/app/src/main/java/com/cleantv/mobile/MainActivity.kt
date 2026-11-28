@@ -302,11 +302,14 @@ fun EmbeddedWebTab(
     onStreamDetected: (StreamSource) -> Unit,
     onCastClick: (StreamSource) -> Unit,
 ) {
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
     Box(modifier = Modifier.fillMaxSize()) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 WebView(ctx).apply {
+                    webViewRef = this
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
@@ -355,7 +358,13 @@ fun EmbeddedWebTab(
 
         if (visible && detectedStream != null) {
             ExtendedFloatingActionButton(
-                onClick = { onCastClick(detectedStream) },
+                onClick = {
+                    webViewRef?.evaluateJavascript(
+                        "(function(){document.querySelectorAll('video,audio').forEach(function(e){try{e.muted=true;e.pause();}catch(_){}});})();",
+                        null,
+                    )
+                    onCastClick(detectedStream)
+                },
                 containerColor = Color(0xFF0284C7),
                 contentColor = Color.White,
                 modifier = Modifier
