@@ -1,0 +1,478 @@
+package com.cleantv.mobile
+
+import android.annotation.SuppressLint
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.provider.Settings
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SettingsRemote
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.cleantv.mobile.relay.StreamSource
+import com.cleantv.mobile.service.CastRelayService
+import com.cleantv.mobile.tv.PanasonicTvClient
+import com.cleantv.mobile.tv.TvStatus
+import com.cleantv.mobile.tv.getPhoneWifiIp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    private val tvClient = PanasonicTvClient()
+    private var relayService: CastRelayService? = null
+    private var isBound = false
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as? CastRelayService.LocalBinder
+            relayService = binder?.getService()
+            isBound = true
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            relayService = null
+            isBound = false
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val intent = Intent(this, CastRelayService::class.java)
+        bindService(intent, connection, Context.BIND_AUTO_CREATE)
+
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                CleanTVApp(
+                    tvClient = tvClient,
+                    onCastStream = { source, title ->
+                        startRelayAndCast(source, title)
+                    },
+                    onOpenMiracast = { openSystemMirroring() },
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (isBound) {
+            unbindService(connection)
+            isBound = false
+        }
+        super.onDestroy()
+    }
+
+    private fun startRelayAndCast(source: StreamSource, title: String) {
+        val svcIntent = Intent(this, CastRelayService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svcIntent)
+        } else {
+            startService(svcIntent)
+        }
+        relayService?.updateSource(source, title)
+    }
+
+    private fun openSystemMirroring() {
+        val intents = listOf(
+            Intent("android.settings.WIFI_DISPLAY_SETTINGS"),
+            Intent(Settings.ACTION_CAST_SETTINGS),
+        )
+        for (i in intents) {
+            if (i.resolveActivity(packageManager) != null) {
+                startActivity(i)
+                return
+            }
+        }
+        Toast.makeText(this, "Không tìm thấy mục Truyền màn hình trên máy này", Toast.LENGTH_SHORT).show()
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CleanTVApp(
+    tvClient: PanasonicTvClient,
+    onCastStream: (StreamSource, String) -> Unit,
+    onOpenMiracast: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var tvIp by remember { mutableStateOf(tvClient.tvIp) }
+    var tvStatus by remember { mutableStateOf(TvStatus(online = false)) }
+    var detectedStream by remember { mutableStateOf<StreamSource?>(null) }
+
+    LaunchedEffect(tvIp) {
+        tvClient.tvIp = tvIp
+        while (true) {
+            tvStatus = tvClient.getStatus()
+            delay(5000)
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF0F172A)),
+                title = {
+                    Column {
+                        Text("CleanTV", fontWeight = FontWeight.Bold)
+                        Text(
+                            text = if (tvStatus.online) {
+                                "TV Online ($tvIp) • ${tvStatus.transportState}"
+                            } else {
+                                "TV Offline ($tvIp)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (tvStatus.online) Color(0xFF22C55E) else Color(0xFFEF4444),
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = {
+                        scope.launch {
+                            val found = tvClient.discoverTvIp()
+                            if (found != null) {
+                                tvIp = found
+                                tvClient.tvIp = found
+                                Toast.makeText(context, "Tìm thấy TV: $found", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Không tìm thấy TV qua SSDP", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Tìm TV")
+                    }
+                    IconButton(onClick = onOpenMiracast) {
+                        Icon(Icons.Default.Cast, contentDescription = "Mirror màn hình")
+                    }
+                },
+            )
+        },
+        bottomBar = {
+            NavigationBar(containerColor = Color(0xFF0F172A)) {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Default.LiveTv, contentDescription = null) },
+                    label = { Text("VTVgo & Phát") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.SettingsRemote, contentDescription = null) },
+                    label = { Text("Điều khiển & Mirror") },
+                )
+            }
+        },
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .background(Color(0xFF020617)),
+        ) {
+            if (selectedTab == 0) {
+                VtvGoWebTab(
+                    detectedStream = detectedStream,
+                    onStreamDetected = { detectedStream = it },
+                    onCastClick = { src ->
+                        scope.launch {
+                            try {
+                                onCastStream(src, "VTVgo Live")
+                                val phoneIp = getPhoneWifiIp()
+                                val isHls = src.url.contains(".m3u8", ignoreCase = true)
+                                val target = if (isHls) {
+                                    "http://$phoneIp:8088/live.ts"
+                                } else {
+                                    "http://$phoneIp:8088/proxy"
+                                }
+                                val mime = if (isHls) "video/vnd.dlna.mpeg-tts" else "video/mp4"
+                                tvClient.castStream(target, mime, "VTVgo Live")
+                                Toast.makeText(context, "Đang phát lên TV!", Toast.LENGTH_SHORT).show()
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Lỗi phát TV: ${e.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                )
+            } else {
+                RemoteAndMirrorTab(
+                    tvIp = tvIp,
+                    tvStatus = tvStatus,
+                    onIpChange = { tvIp = it },
+                    tvClient = tvClient,
+                    onOpenMiracast = onOpenMiracast,
+                )
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun VtvGoWebTab(
+    detectedStream: StreamSource?,
+    onStreamDetected: (StreamSource) -> Unit,
+    onCastClick: (StreamSource) -> Unit,
+) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    webChromeClient = WebChromeClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val reqUrl = request?.url?.toString().orEmpty()
+                            if (reqUrl.contains(".m3u8", ignoreCase = true) ||
+                                reqUrl.contains(".mp4", ignoreCase = true)
+                            ) {
+                                val headers = request?.requestHeaders.orEmpty()
+                                val ua = headers["User-Agent"] ?: settings.userAgentString
+                                val ref = headers["Referer"] ?: "https://vtvgo.vn/"
+                                val cookie = CookieManager.getInstance().getCookie(reqUrl).orEmpty()
+                                view?.post {
+                                    onStreamDetected(
+                                        StreamSource(
+                                            url = reqUrl,
+                                            referer = ref,
+                                            userAgent = ua,
+                                            cookie = cookie,
+                                        ),
+                                    )
+                                }
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+                    }
+                    loadUrl("https://vtvgo.vn/")
+                }
+            },
+        )
+
+        if (detectedStream != null) {
+            ExtendedFloatingActionButton(
+                onClick = { onCastClick(detectedStream) },
+                containerColor = Color(0xFF0284C7),
+                contentColor = Color.White,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+                icon = { Icon(Icons.Default.Cast, contentDescription = null) },
+                text = { Text("Phát kênh này lên TV", fontWeight = FontWeight.Bold) },
+            )
+        }
+    }
+}
+
+@Composable
+fun RemoteAndMirrorTab(
+    tvIp: String,
+    tvStatus: TvStatus,
+    onIpChange: (String) -> Unit,
+    tvClient: PanasonicTvClient,
+    onOpenMiracast: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var sliderVol by remember(tvStatus.volume) {
+        mutableFloatStateOf((tvStatus.volume ?: 20).toFloat())
+    }
+    var ipInput by remember(tvIp) { mutableStateOf(tvIp) }
+
+    fun send(key: String) {
+        scope.launch {
+            runCatching { tvClient.sendKey(key) }
+                .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(14.dp),
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text("Mirroring màn hình (Miracast)", fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Bật chế độ Mirroring trên TV Panasonic (Mạng → Cài đặt Mirroring), sau đó bấm nút bên dưới để ghép từ điện thoại.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFCBD5E1),
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = onOpenMiracast,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                ) {
+                    Icon(Icons.Default.Cast, contentDescription = null)
+                    Spacer(Modifier.padding(4.dp))
+                    Text("Mở Truyền màn hình (Miracast)")
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(14.dp),
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text("Phát DLNA & Âm lượng", fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { scope.launch { runCatching { tvClient.play() } } }, modifier = Modifier.weight(1f)) {
+                        Text("Phát")
+                    }
+                    OutlinedButton(onClick = { scope.launch { runCatching { tvClient.pause() } } }, modifier = Modifier.weight(1f)) {
+                        Text("Tạm dừng")
+                    }
+                    OutlinedButton(onClick = { scope.launch { runCatching { tvClient.stop() } } }, modifier = Modifier.weight(1f)) {
+                        Text("Dừng")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Âm lượng: ${sliderVol.toInt()}")
+                Slider(
+                    value = sliderVol,
+                    onValueChange = { sliderVol = it },
+                    onValueChangeFinished = {
+                        scope.launch { runCatching { tvClient.setVolume(sliderVol.toInt()) } }
+                    },
+                    valueRange = 0f..100f,
+                )
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(14.dp),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Điều khiển Panasonic", fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { send("NRC_POWER-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Nguồn") }
+                    Button(onClick = { send("NRC_HOME-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Home") }
+                    Button(onClick = { send("NRC_RETURN-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Trở về") }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = { send("NRC_UP-ONOFF") }, modifier = Modifier.weight(1f)) { Text("▲") }
+                    Spacer(Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { send("NRC_LEFT-ONOFF") }, modifier = Modifier.weight(1f)) { Text("◀") }
+                    Button(onClick = { send("NRC_ENTER-ONOFF") }, modifier = Modifier.weight(1f)) { Text("OK") }
+                    Button(onClick = { send("NRC_RIGHT-ONOFF") }, modifier = Modifier.weight(1f)) { Text("▶") }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = { send("NRC_DOWN-ONOFF") }, modifier = Modifier.weight(1f)) { Text("▼") }
+                    Spacer(Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { send("NRC_VOLDOWN-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Vol -") }
+                    OutlinedButton(onClick = { send("NRC_MUTE-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Tắt tiếng") }
+                    OutlinedButton(onClick = { send("NRC_VOLUP-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Vol +") }
+                }
+                OutlinedButton(
+                    onClick = { scope.launch { runCatching { tvClient.launchYouTube() } } },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Mở YouTube trên TV")
+                }
+            }
+        }
+
+        Surface(color = Color(0xFF1E293B), shape = RoundedCornerShape(14.dp)) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text("Địa chỉ IP TV", fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = ipInput,
+                        onValueChange = { ipInput = it },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(onClick = { onIpChange(ipInput.trim()) }) { Text("Lưu") }
+                }
+            }
+        }
+    }
+}

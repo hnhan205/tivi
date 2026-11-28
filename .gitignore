@@ -1,0 +1,14 @@
+# CleanTV Cast media uploads
+media/
+__pycache__/
+*.pyc
+
+# Android / Gradle
+CleanTVMobile/.gradle/
+CleanTVMobile/build/
+CleanTVMobile/app/build/
+CleanTVMobile/local.properties
+CleanTVMobile/.idea/
+*.iml
+*.apk
+*.aab
