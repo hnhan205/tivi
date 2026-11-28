@@ -36,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.OndemandVideo
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SettingsRemote
 import androidx.compose.material3.Button
@@ -74,6 +75,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.cleantv.mobile.ir.PanasonicIrController
 import com.cleantv.mobile.relay.StreamSource
 import com.cleantv.mobile.service.CastRelayService
 import com.cleantv.mobile.tv.PanasonicTvClient
@@ -160,12 +162,33 @@ fun CleanTVApp(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val irController = remember { PanasonicIrController(context) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var tvIp by remember { mutableStateOf(tvClient.tvIp) }
     var tvStatus by remember { mutableStateOf(TvStatus(online = false)) }
     var vtvStream by remember { mutableStateOf<StreamSource?>(null) }
     var ytStream by remember { mutableStateOf<StreamSource?>(null) }
+    var irVariantIndex by remember { mutableIntStateOf(0) }
+
+    fun triggerSmartPower() {
+        scope.launch {
+            if (tvStatus.online) {
+                val wifiOk = runCatching { tvClient.sendKey("NRC_POWER-ONOFF") }.isSuccess
+                if (wifiOk) {
+                    Toast.makeText(context, "Đã gửi lệnh Nguồn qua Wi-Fi", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+            }
+            irController.transmitPower(irVariantIndex)
+                .onSuccess { v ->
+                    Toast.makeText(context, "Đã phát IR: ${v.label}", Toast.LENGTH_SHORT).show()
+                }
+                .onFailure { err ->
+                    Toast.makeText(context, err.message ?: "Lỗi phát IR", Toast.LENGTH_LONG).show()
+                }
+        }
+    }
 
     LaunchedEffect(tvIp) {
         tvClient.tvIp = tvIp
@@ -194,6 +217,13 @@ fun CleanTVApp(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { triggerSmartPower() }) {
+                        Icon(
+                            Icons.Default.PowerSettingsNew,
+                            contentDescription = "Bật/Tắt TV (IR/Wi-Fi)",
+                            tint = if (tvStatus.online) Color(0xFF22C55E) else Color(0xFFF97316),
+                        )
+                    }
                     IconButton(onClick = {
                         scope.launch {
                             val found = tvClient.discoverTvIp()
@@ -285,6 +315,19 @@ fun CleanTVApp(
                     tvStatus = tvStatus,
                     onIpChange = { tvIp = it },
                     tvClient = tvClient,
+                    irController = irController,
+                    irVariantIndex = irVariantIndex,
+                    onPowerClick = { triggerSmartPower() },
+                    onTryNextIr = {
+                        irVariantIndex = (irVariantIndex + 1) % irController.variants.size
+                        irController.transmitPower(irVariantIndex)
+                            .onSuccess { v ->
+                                Toast.makeText(context, "Thử mã ${irVariantIndex + 1}/${irController.variants.size}: ${v.label}", Toast.LENGTH_SHORT).show()
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(context, err.message ?: "Lỗi phát IR", Toast.LENGTH_LONG).show()
+                            }
+                    },
                     onOpenMiracast = onOpenMiracast,
                 )
             }
@@ -383,6 +426,10 @@ fun RemoteAndMirrorTab(
     tvStatus: TvStatus,
     onIpChange: (String) -> Unit,
     tvClient: PanasonicTvClient,
+    irController: PanasonicIrController,
+    irVariantIndex: Int,
+    onPowerClick: () -> Unit,
+    onTryNextIr: () -> Unit,
     onOpenMiracast: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -469,9 +516,21 @@ fun RemoteAndMirrorTab(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Điều khiển Panasonic", fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { send("NRC_POWER-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Nguồn") }
+                    Button(onClick = onPowerClick, modifier = Modifier.weight(1f)) {
+                        Text(if (tvStatus.online) "Nguồn (Wi-Fi)" else "Nguồn (IR)")
+                    }
                     Button(onClick = { send("NRC_HOME-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Home") }
                     Button(onClick = { send("NRC_RETURN-ONOFF") }, modifier = Modifier.weight(1f)) { Text("Trở về") }
+                }
+                OutlinedButton(onClick = onTryNextIr, modifier = Modifier.fillMaxWidth()) {
+                    val hasIr = irController.hasIrEmitter()
+                    Text(
+                        if (hasIr) {
+                            "Thử mã Nguồn IR khác (${irVariantIndex + 1}/${irController.variants.size})"
+                        } else {
+                            "Điện thoại không có mắt hồng ngoại (IR)"
+                        },
+                    )
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Spacer(Modifier.weight(1f))
