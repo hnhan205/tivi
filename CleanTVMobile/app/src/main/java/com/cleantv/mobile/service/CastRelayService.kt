@@ -19,6 +19,7 @@ class CastRelayService : Service() {
         const val NOTIF_ID = 1001
         const val ACTION_STOP = "com.cleantv.mobile.ACTION_STOP"
         const val EXTRA_URL = "extra_url"
+        const val EXTRA_AUDIO_URL = "extra_audio_url"
         const val EXTRA_REFERER = "extra_referer"
         const val EXTRA_UA = "extra_ua"
         const val EXTRA_COOKIE = "extra_cookie"
@@ -31,11 +32,12 @@ class CastRelayService : Service() {
     }
 
     private val binder = LocalBinder()
-    private val relayServer = HlsRelayServer(RELAY_PORT)
+    private lateinit var relayServer: HlsRelayServer
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        relayServer = HlsRelayServer(this, RELAY_PORT)
         relayServer.start()
     }
 
@@ -52,6 +54,7 @@ class CastRelayService : Service() {
         if (!url.isNullOrBlank()) {
             relayServer.currentSource = StreamSource(
                 url = url,
+                audioUrl = intent.getStringExtra(EXTRA_AUDIO_URL).orEmpty(),
                 referer = intent.getStringExtra(EXTRA_REFERER).orEmpty(),
                 userAgent = intent.getStringExtra(EXTRA_UA).orEmpty(),
                 cookie = intent.getStringExtra(EXTRA_COOKIE).orEmpty(),

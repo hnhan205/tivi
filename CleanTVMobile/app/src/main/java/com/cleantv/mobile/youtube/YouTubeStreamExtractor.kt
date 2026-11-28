@@ -76,10 +76,41 @@ object YouTubeStreamExtractor {
 
         val hls = info.hlsUrl
         if (!hls.isNullOrBlank()) {
+            val (videoHls, audioHls) = parseDemuxedHls(hls)
             return@withContext ExtractedYouTube(
                 title = title,
                 source = StreamSource(
-                    url = hls,
+                    url = videoHls,
+                    audioUrl = audioHls,
+                    referer = "https://www.youtube.com/",
+                    userAgent = YT_USER_AGENT,
+                ),
+            )
+        }
+
+        val h264Video = info.videoOnlyStreams
+            .filter {
+                it.format == MediaFormat.MPEG_4 &&
+                    !it.content.isNullOrBlank() &&
+                    it.height in 240..720 &&
+                    (it.codec.orEmpty().contains("avc", ignoreCase = true) || it.codec.isNullOrBlank())
+            }
+            .maxByOrNull { it.height }
+            ?: info.videoOnlyStreams
+                .filter { it.format == MediaFormat.MPEG_4 && !it.content.isNullOrBlank() }
+                .minByOrNull { it.height }
+
+        val aacAudio = info.audioStreams
+            .filter { it.format == MediaFormat.M4A && !it.content.isNullOrBlank() }
+            .maxByOrNull { it.averageBitrate }
+            ?: info.audioStreams.firstOrNull { !it.content.isNullOrBlank() }
+
+        if (h264Video != null && aacAudio != null) {
+            return@withContext ExtractedYouTube(
+                title = title,
+                source = StreamSource(
+                    url = h264Video.content,
+                    audioUrl = aacAudio.content,
                     referer = "https://www.youtube.com/",
                     userAgent = YT_USER_AGENT,
                 ),
@@ -101,4 +132,44 @@ object YouTubeStreamExtractor {
             ),
         )
     }
+
+    private fun parseDemuxedHls(masterUrl: String): Pair<String, String> {
+        val text = runCatching {
+            val conn = (URL(masterUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", YT_USER_AGENT)
+            }
+            conn.inputStream.bufferedReader().use { it.readText() }
+        }.getOrNull() ?: return masterUrl to ""
+
+        val audioUri = Regex("""#EXT-X-MEDIA:TYPE=AUDIO[^\r\n]*URI="([^"]+)"""")
+            .find(text)?.groupValues?.getOrNull(1)
+            ?.let { resolveUrl(masterUrl, it) }
+            .orEmpty()
+
+        var chosenVideo = masterUrl
+        var chosenBw = -1
+        var fallbackVideo = masterUrl
+        var pendingBw = 0
+        for (raw in text.lines()) {
+            val line = raw.trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                pendingBw = Regex("BANDWIDTH=(\\d+)").find(line)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            } else if (line.isNotEmpty() && !line.startsWith("#")) {
+                val resolved = resolveUrl(masterUrl, line)
+                if (fallbackVideo == masterUrl) fallbackVideo = resolved
+                if (pendingBw in 400_000..3_500_000 && pendingBw >= chosenBw) {
+                    chosenBw = pendingBw
+                    chosenVideo = resolved
+                }
+            }
+        }
+        val finalVideo = if (chosenBw > 0) chosenVideo else fallbackVideo
+        return finalVideo to audioUri
+    }
+
+    private fun resolveUrl(baseUrl: String, relative: String): String =
+        runCatching { URL(URL(baseUrl), relative).toString() }.getOrDefault(relative)
 }

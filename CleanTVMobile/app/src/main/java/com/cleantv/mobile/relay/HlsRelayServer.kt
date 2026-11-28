@@ -1,6 +1,10 @@
 package com.cleantv.mobile.relay
 
+import android.content.Context
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegKitConfig
 import java.io.BufferedReader
+import java.io.FileInputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.HttpURLConnection
@@ -12,16 +16,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 data class StreamSource(
     val url: String,
+    val audioUrl: String = "",
     val referer: String = "https://vtvgo.vn/",
     val userAgent: String = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
     val cookie: String = "",
 )
 
 /**
- * Lightweight local HTTP server that relays HTTPS HLS (.m3u8) or MP4 streams
- * as plain HTTP MPEG-TS/MP4 so the 2016 Panasonic DLNA MediaRenderer can play them.
+ * Local HTTP server that relays VTVgo HLS (.m3u8) directly or muxes separate
+ * YouTube Video+Audio streams into MPEG-TS via FFmpegKit for Panasonic DLNA.
  */
-class HlsRelayServer(private val port: Int = 8088) {
+class HlsRelayServer(
+    private val context: Context,
+    private val port: Int = 8088,
+) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
@@ -76,10 +84,74 @@ class HlsRelayServer(private val port: Int = 8088) {
             }
 
             if (path.startsWith("/live.ts")) {
-                streamHlsAsMpegTs(src, out, headOnly)
+                val needsFfmpegMux = src.audioUrl.isNotBlank() || !src.url.contains(".m3u8", ignoreCase = true)
+                if (needsFfmpegMux) {
+                    streamViaFfmpegPipe(src, out, headOnly)
+                } else {
+                    streamHlsAsMpegTs(src, out, headOnly)
+                }
             } else {
                 proxyDirect(src, rangeHeader, out, headOnly)
             }
+        }
+    }
+
+    private fun streamViaFfmpegPipe(src: StreamSource, out: OutputStream, headOnly: Boolean) {
+        val headers = (
+            "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: video/vnd.dlna.mpeg-tts\r\n" +
+                "transferMode.dlna.org: Streaming\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray()
+        out.write(headers)
+        out.flush()
+        if (headOnly) return
+
+        val pipePath = FFmpegKitConfig.registerNewFFmpegPipe(context)
+        val args = mutableListOf("-y", "-loglevel", "error")
+        val headerStr = buildString {
+            if (src.referer.isNotBlank()) append("Referer: ${src.referer}\r\n")
+            if (src.userAgent.isNotBlank()) append("User-Agent: ${src.userAgent}\r\n")
+            if (src.cookie.isNotBlank()) append("Cookie: ${src.cookie}\r\n")
+        }
+        if (headerStr.isNotBlank()) {
+            args.addAll(listOf("-headers", headerStr))
+        }
+        args.addAll(listOf("-i", src.url))
+
+        if (src.audioUrl.isNotBlank()) {
+            if (headerStr.isNotBlank()) {
+                args.addAll(listOf("-headers", headerStr))
+            }
+            args.addAll(listOf("-i", src.audioUrl, "-map", "0:v:0", "-map", "1:a:0"))
+        }
+
+        args.addAll(
+            listOf(
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-b:a", "128k",
+                "-f", "mpegts",
+                pipePath,
+            ),
+        )
+
+        val session = FFmpegKit.executeWithArgumentsAsync(args.toTypedArray()) { }
+        try {
+            FileInputStream(pipePath).use { input ->
+                val buf = ByteArray(32768)
+                while (running.get() && currentSource?.url == src.url) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+            }
+            out.flush()
+        } catch (_: Exception) {
+            // TV disconnected or source switched
+        } finally {
+            runCatching { session.cancel() }
+            runCatching { FFmpegKitConfig.closeFFmpegPipe(pipePath) }
         }
     }
 
@@ -155,7 +227,6 @@ class HlsRelayServer(private val port: Int = 8088) {
             } else if (line.isNotEmpty() && !line.startsWith("#")) {
                 val resolved = resolveRelativeUrl(masterUrl, line)
                 if (fallbackUrl == masterUrl) fallbackUrl = resolved
-                // Prefer <= 3.5 Mbps so 2016 TV Wi-Fi & buffer stay stable without stuttering
                 if (pendingBandwidth in 500_000..3_500_000 && pendingBandwidth >= chosenBandwidth) {
                     chosenBandwidth = pendingBandwidth
                     chosenUrl = resolved

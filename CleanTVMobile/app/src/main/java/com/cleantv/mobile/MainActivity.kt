@@ -45,7 +45,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -133,6 +132,7 @@ class MainActivity : ComponentActivity() {
     private fun startRelayAndCast(source: StreamSource, title: String) {
         val svcIntent = Intent(this, CastRelayService::class.java).apply {
             putExtra(CastRelayService.EXTRA_URL, source.url)
+            putExtra(CastRelayService.EXTRA_AUDIO_URL, source.audioUrl)
             putExtra(CastRelayService.EXTRA_REFERER, source.referer)
             putExtra(CastRelayService.EXTRA_UA, source.userAgent)
             putExtra(CastRelayService.EXTRA_COOKIE, source.cookie)
@@ -177,7 +177,6 @@ fun CleanTVApp(
     var tvStatus by remember { mutableStateOf(TvStatus(online = false)) }
     var vtvStream by remember { mutableStateOf<StreamSource?>(null) }
     var ytStream by remember { mutableStateOf<StreamSource?>(null) }
-    var ytAutoCast by remember { mutableStateOf(true) }
     var lastYtVideoId by remember { mutableStateOf("") }
     var irVariantIndex by remember { mutableIntStateOf(0) }
 
@@ -289,13 +288,8 @@ fun CleanTVApp(
                     try {
                         onCastStream(activeSrc, title)
                         val phoneIp = getPhoneWifiIp()
-                        val isHls = activeSrc.url.contains(".m3u8", ignoreCase = true)
-                        val target = if (isHls) {
-                            "http://$phoneIp:8088/live.ts"
-                        } else {
-                            "http://$phoneIp:8088/proxy"
-                        }
-                        val mime = if (isHls) "video/vnd.dlna.mpeg-tts" else "video/mp4"
+                        val target = "http://$phoneIp:8088/live.ts"
+                        val mime = "video/vnd.dlna.mpeg-tts"
                         tvClient.castStream(target, mime, title)
                         if (showToast && attempt == 0) {
                             Toast.makeText(context, "Đang phát $title lên TV!", Toast.LENGTH_SHORT).show()
@@ -330,7 +324,6 @@ fun CleanTVApp(
                 defaultReferer = "https://vtvgo.vn/",
                 visible = selectedTab == 0,
                 detectedStream = vtvStream,
-                autoCastEnabled = false,
                 interceptMediaRequests = true,
                 onStreamDetected = { vtvStream = it },
                 onCastClick = { castSource(it, "VTVgo Live", latestStreamProvider = { vtvStream }) },
@@ -340,25 +333,16 @@ fun CleanTVApp(
                 defaultReferer = "https://m.youtube.com/",
                 visible = selectedTab == 1,
                 detectedStream = ytStream,
-                autoCastEnabled = ytAutoCast,
                 interceptMediaRequests = false,
-                onToggleAutoCast = { ytAutoCast = !ytAutoCast },
                 onPageUrlChanged = { pageUrl ->
                     val videoId = YouTubeStreamExtractor.extractVideoId(pageUrl) ?: return@EmbeddedWebTab
                     if (videoId == lastYtVideoId) return@EmbeddedWebTab
                     lastYtVideoId = videoId
+                    ytStream = null
                     scope.launch {
                         runCatching { YouTubeStreamExtractor.extractPlayableStream(videoId) }
                             .onSuccess { extracted ->
                                 ytStream = extracted.source
-                                if (ytAutoCast) {
-                                    castSource(
-                                        extracted.source,
-                                        extracted.title,
-                                        latestStreamProvider = { ytStream },
-                                        showToast = true,
-                                    )
-                                }
                             }
                             .onFailure { err ->
                                 Toast.makeText(
@@ -407,9 +391,7 @@ fun EmbeddedWebTab(
     defaultReferer: String,
     visible: Boolean,
     detectedStream: StreamSource?,
-    autoCastEnabled: Boolean,
     interceptMediaRequests: Boolean = true,
-    onToggleAutoCast: (() -> Unit)? = null,
     onPageUrlChanged: ((String) -> Unit)? = null,
     onStreamDetected: (StreamSource) -> Unit,
     onCastClick: (StreamSource) -> Unit,
@@ -437,7 +419,6 @@ fun EmbeddedWebTab(
                         override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                             super.doUpdateVisitedHistory(view, url, isReload)
                             if (!url.isNullOrBlank() && onPageUrlChanged != null) {
-                                if (autoCastEnabled) silencePhonePlayer()
                                 onPageUrlChanged(url)
                             }
                         }
@@ -445,7 +426,6 @@ fun EmbeddedWebTab(
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
                             if (!url.isNullOrBlank() && onPageUrlChanged != null) {
-                                if (autoCastEnabled) silencePhonePlayer()
                                 onPageUrlChanged(url)
                             }
                         }
@@ -474,9 +454,6 @@ fun EmbeddedWebTab(
                                 val ref = headers["Referer"] ?: defaultReferer
                                 val cookie = CookieManager.getInstance().getCookie(reqUrl).orEmpty()
                                 view?.post {
-                                    if (autoCastEnabled) {
-                                        silencePhonePlayer()
-                                    }
                                     onStreamDetected(
                                         StreamSource(
                                             url = reqUrl,
@@ -497,19 +474,6 @@ fun EmbeddedWebTab(
                 webView.visibility = if (visible) View.VISIBLE else View.GONE
             },
         )
-
-        if (visible && onToggleAutoCast != null) {
-            FilterChip(
-                selected = autoCastEnabled,
-                onClick = onToggleAutoCast,
-                label = {
-                    Text(if (autoCastEnabled) "Tự phát TV: BẬT" else "Tự phát TV: TẮT")
-                },
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(12.dp),
-            )
-        }
 
         if (visible && detectedStream != null) {
             ExtendedFloatingActionButton(
